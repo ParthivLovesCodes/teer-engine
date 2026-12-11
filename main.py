@@ -1,25 +1,30 @@
 import os
+from collections import Counter
+from datetime import date, timedelta
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, Date, String
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
-from pydantic import BaseModel
-from datetime import date, timedelta
-from fastapi.middleware.cors import CORSMiddleware
-import pandas as pd
-from collections import Counter
 
-# Auto-fix Neon URL for SQLAlchemy + psycopg2
-raw_url = os.getenv("DATABASE_URL", "")
+# --- 1. DATABASE CONNECTION (NEON POSTGRESQL) ---
+raw_url = os.getenv("DATABASE_URL", "").strip()
+if not raw_url:
+    raise RuntimeError("DATABASE_URL environment variable is not set.")
+
 if raw_url.startswith("postgres://"):
     raw_url = raw_url.replace("postgres://", "postgresql+psycopg2://", 1)
 elif raw_url.startswith("postgresql://"):
     raw_url = raw_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+
 SQLALCHEMY_DATABASE_URL = raw_url.replace("&channel_binding=require", "")
 
 engine = create_engine(SQLALCHEMY_DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
+
+# --- 2. DATABASE MODELS ---
 class TeerResult(Base):
     __tablename__ = "teer_results"
     id = Column(Integer, primary_key=True, index=True)
@@ -29,34 +34,39 @@ class TeerResult(Base):
     sr = Column(Integer)
 
 
-# --- 2. PYDANTIC SCHEMAS ---
+class TeerPrediction(Base):
+    __tablename__ = "teer_predictions"
+    id = Column(Integer, primary_key=True, index=True)
+    city = Column(String, index=True)
+    target_date = Column(String, index=True)
+    numbers = Column(String)
+
+
+Base.metadata.create_all(bind=engine)
+
+
+# --- 3. PYDANTIC SCHEMAS ---
 class ResultCreate(BaseModel):
     city: str
     result_date: date
     fr: int
     sr: int
 
+
 class ResultResponse(ResultCreate):
     id: int
+
     class Config:
         from_attributes = True
 
-class TeerPrediction(Base):
-    __tablename__ = "teer_predictions"
-    id = Column(Integer, primary_key=True, index=True)
-    city = Column(String, index=True)
-    target_date = Column(String, unique=True, index=True)
-    numbers = Column(String)
 
 class PredictionCreate(BaseModel):
     city: str
     target_date: str
     numbers: str
 
-Base.metadata.create_all(bind=engine)
 
-
-# --- 3. CORE PREDICTION LOGIC ---
+# --- 4. CORE PREDICTION LOGIC ---
 PROFILES = {
     "V6.0": {
         "w_recent_sr": 0.6, "w_recent_fr": 0.3, "w_house": 0.2,
@@ -64,9 +74,11 @@ PROFILES = {
     }
 }
 
+
 def get_value(digit):
-    val_map = {0:5, 1:6, 2:7, 3:8, 4:9, 5:0, 6:1, 7:2, 8:3, 9:4}
+    val_map = {0: 5, 1: 6, 2: 7, 3: 8, 4: 9, 5: 0, 6: 1, 7: 2, 8: 3, 9: 4}
     return val_map[digit]
+
 
 def generate_shield(n):
     h = n // 10
@@ -78,25 +90,36 @@ def generate_shield(n):
     family = [n, palti, house_cut, ending_cut, full_cut]
     return list(dict.fromkeys(family))
 
+
 def get_infection_data(current_city: str, db: Session):
-    other_city = 'Shillong' if current_city.lower() == 'khanapara' else 'Khanapara'
-    last_result = db.query(TeerResult).filter(TeerResult.city == other_city).order_by(TeerResult.result_date.desc()).first()
+    other_city = "Shillong" if current_city.lower() == "khanapara" else "Khanapara"
+    last_result = (
+        db.query(TeerResult)
+        .filter(TeerResult.city == other_city)
+        .order_by(TeerResult.result_date.desc())
+        .first()
+    )
 
     if last_result:
-        return (last_result.fr // 10, last_result.fr % 10), (last_result.sr // 10, last_result.sr % 10), other_city
+        return (
+            (last_result.fr // 10, last_result.fr % 10),
+            (last_result.sr // 10, last_result.sr % 10),
+            other_city,
+        )
     return None, None, None
 
 
-# --- 4. FASTAPI APPLICATION ---
+# --- 5. FASTAPI APPLICATION ---
 app = FastAPI(title="Teer Prediction API - V6.0 Evasion Protocol")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 def get_db():
     db = SessionLocal()
@@ -105,28 +128,59 @@ def get_db():
     finally:
         db.close()
 
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "message": "Teer Prediction API is live"}
+
+
 @app.post("/api/results", response_model=ResultResponse)
 def add_daily_result(result: ResultCreate, db: Session = Depends(get_db)):
-    existing = db.query(TeerResult).filter(
-        TeerResult.city == result.city, TeerResult.result_date == result.result_date
-    ).first()
+    city_name = result.city.capitalize()
+    existing = (
+        db.query(TeerResult)
+        .filter(
+            TeerResult.city == city_name,
+            TeerResult.result_date == result.result_date,
+        )
+        .first()
+    )
     if existing:
         raise HTTPException(status_code=400, detail="Result already exists.")
 
-    db_result = TeerResult(**result.model_dump())
+    db_result = TeerResult(
+        city=city_name,
+        result_date=result.result_date,
+        fr=result.fr,
+        sr=result.sr,
+    )
     db.add(db_result)
     db.commit()
     db.refresh(db_result)
     return db_result
 
+
 @app.get("/api/history/{city}")
 def get_history(city: str, limit: int = 100, db: Session = Depends(get_db)):
-    results = db.query(TeerResult).filter(TeerResult.city == city.capitalize()).order_by(TeerResult.result_date.desc()).limit(limit).all()
+    results = (
+        db.query(TeerResult)
+        .filter(TeerResult.city == city.capitalize())
+        .order_by(TeerResult.result_date.desc())
+        .limit(limit)
+        .all()
+    )
     return results
+
 
 @app.get("/api/predict/{city}")
 def generate_prediction(city: str, db: Session = Depends(get_db)):
-    results = db.query(TeerResult).filter(TeerResult.city == city.capitalize()).order_by(TeerResult.result_date.desc()).limit(30).all()
+    results = (
+        db.query(TeerResult)
+        .filter(TeerResult.city == city.capitalize())
+        .order_by(TeerResult.result_date.desc())
+        .limit(30)
+        .all()
+    )
 
     if not results:
         raise HTTPException(status_code=400, detail="Need history data to predict")
@@ -178,17 +232,20 @@ def generate_prediction(city: str, db: Session = Depends(get_db)):
             (bait + 50) % 100,
             (bait + 1) % 100,
             (bait - 1) % 100,
-            int(str(bait)[::-1]) if bait > 9 else bait * 10
+            int(str(bait)[::-1]) if bait > 9 else bait * 10,
         ]
-        shields.append({
-            "bait": f"{bait:02d}",
-            "evasion_hits": [f"{h:02d}" for h in set(evasion)]
-        })
+        shields.append(
+            {
+                "bait": f"{bait:02d}",
+                "evasion_hits": [f"{h:02d}" for h in set(evasion)],
+            }
+        )
 
     return {
         "raw_bait_targets": [f"{b:02d}" for b in raw_bait],
-        "evasion_shields": shields
+        "evasion_shields": shields,
     }
+
 
 @app.delete("/api/results/{result_id}")
 def delete_result(result_id: int, db: Session = Depends(get_db)):
@@ -199,9 +256,16 @@ def delete_result(result_id: int, db: Session = Depends(get_db)):
     db.commit()
     return {"message": "Deleted successfully"}
 
+
 @app.get("/api/analytics/{city}")
 def get_analytics(city: str, db: Session = Depends(get_db)):
-    results = db.query(TeerResult).filter(TeerResult.city == city.capitalize()).order_by(TeerResult.result_date.desc()).limit(30).all()
+    results = (
+        db.query(TeerResult)
+        .filter(TeerResult.city == city.capitalize())
+        .order_by(TeerResult.result_date.desc())
+        .limit(30)
+        .all()
+    )
 
     if not results:
         raise HTTPException(status_code=404, detail="Not enough data for analytics")
@@ -236,26 +300,40 @@ def get_analytics(city: str, db: Session = Depends(get_db)):
         "jora_hits": jora_hits,
         "jora_probability": round((jora_hits / (len(results) * 2)) * 100, 1),
         "fr_odd_even_skew": skew,
-        "odd_percentage": round((odd_count / 7) * 100, 1)
+        "odd_percentage": round((odd_count / 7) * 100, 1),
     }
+
 
 @app.post("/api/predictions")
 def save_prediction(data: PredictionCreate, db: Session = Depends(get_db)):
-    existing = db.query(TeerPrediction).filter(
-        TeerPrediction.city == data.city.capitalize(),
-        TeerPrediction.target_date == data.target_date
-    ).first()
+    existing = (
+        db.query(TeerPrediction)
+        .filter(
+            TeerPrediction.city == data.city.capitalize(),
+            TeerPrediction.target_date == data.target_date,
+        )
+        .first()
+    )
 
     if existing:
         existing.numbers = data.numbers
     else:
-        new_pred = TeerPrediction(city=data.city.capitalize(), target_date=data.target_date, numbers=data.numbers)
+        new_pred = TeerPrediction(
+            city=data.city.capitalize(),
+            target_date=data.target_date,
+            numbers=data.numbers,
+        )
         db.add(new_pred)
 
     db.commit()
     return {"message": "Prediction archived for tracking!"}
 
+
 @app.get("/api/predictions/{city}")
 def get_predictions(city: str, db: Session = Depends(get_db)):
-    preds = db.query(TeerPrediction).filter(TeerPrediction.city == city.capitalize()).all()
+    preds = (
+        db.query(TeerPrediction)
+        .filter(TeerPrediction.city == city.capitalize())
+        .all()
+    )
     return {p.target_date: p.numbers for p in preds}
