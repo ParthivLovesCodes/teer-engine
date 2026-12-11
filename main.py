@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI, Depends, HTTPException
 from sqlalchemy import create_engine, Column, Integer, Date, String
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
@@ -7,10 +8,13 @@ from fastapi.middleware.cors import CORSMiddleware
 import pandas as pd
 from collections import Counter
 
-# --- 1. DATABASE CONNECTION (NEON POSTGRESQL) ---
-# Replace everything after postgresql+psycopg2:// with your Neon URL
-# Example: "postgresql+psycopg2://neondb_owner:password@ep-xyz.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
-SQLALCHEMY_DATABASE_URL = "postgresql+psycopg2://neondb_owner:npg_nxf3akPsF8Rg@ep-bitter-rice-birvi7w8-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+# Auto-fix Neon URL for SQLAlchemy + psycopg2
+raw_url = os.getenv("DATABASE_URL", "")
+if raw_url.startswith("postgres://"):
+    raw_url = raw_url.replace("postgres://", "postgresql+psycopg2://", 1)
+elif raw_url.startswith("postgresql://"):
+    raw_url = raw_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+SQLALCHEMY_DATABASE_URL = raw_url.replace("&channel_binding=require", "")
 
 engine = create_engine(SQLALCHEMY_DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
