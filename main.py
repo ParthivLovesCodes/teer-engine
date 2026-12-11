@@ -10,7 +10,7 @@ from collections import Counter
 # --- 1. DATABASE CONNECTION (NEON POSTGRESQL) ---
 # Replace everything after postgresql+psycopg2:// with your Neon URL
 # Example: "postgresql+psycopg2://neondb_owner:password@ep-xyz.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
-SQLALCHEMY_DATABASE_URL = "postgresql://neondb_owner:npg_nxf3akPsF8Rg@ep-bitter-rice-birvi7w8-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+SQLALCHEMY_DATABASE_URL = "postgresql+psycopg2://neondb_owner:npg_nxf3akPsF8Rg@ep-bitter-rice-birvi7w8-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
 
 engine = create_engine(SQLALCHEMY_DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
