@@ -187,18 +187,30 @@ def generate_prediction(city: str, db: Session = Depends(get_db)):
 
     scores = {i: 0.0 for i in range(100)}
 
-    # --- PHASE 1: V6.0 BASE LOGIC (Time Decay & Gravity) ---
+    # --- PHASE 1: V6.0 BASE LOGIC (Faster Decay & Stronger Daily Weight) ---
     for i, row in enumerate(results):
-        decay = 0.95 ** i
-        scores[row.fr] += 1.0 * decay
-        scores[row.sr] += 0.6 * decay
+        decay = 0.78 ** i
+        scores[row.fr] += 3.0 * decay
+        scores[row.sr] += 2.0 * decay
 
         cut_fr = (row.fr + 50) % 100
         cut_sr = (row.sr + 50) % 100
-        scores[cut_fr] += 0.4 * decay
-        scores[cut_sr] += 0.2 * decay
+        scores[cut_fr] += 1.2 * decay
+        scores[cut_sr] += 0.8 * decay
 
-    # --- PHASE 2: V7.0 DYNAMIC LEARNING MODULE ---
+    # --- PHASE 1.5: RECENT 3-DAY HOUSE & ENDING GRAVITY ---
+    for i, row in enumerate(results[:3]):
+        r_decay = 0.70 ** i
+        fr_h, fr_e = row.fr // 10, row.fr % 10
+        sr_h, sr_e = row.sr // 10, row.sr % 10
+        for num in range(100):
+            h, e = num // 10, num % 10
+            if h == fr_h or e == fr_e:
+                scores[num] += 0.35 * r_decay
+            if h == sr_h or e == sr_e:
+                scores[num] += 0.20 * r_decay
+
+    # --- PHASE 2: V7.0 DYNAMIC LEARNING MODULE (Balanced Tie-Breakers) ---
     recent_7_fr = [r.fr for r in results[:7]]
     odd_count = sum(1 for n in recent_7_fr if n % 2 != 0)
     is_odd_heavy = odd_count > 3
@@ -212,15 +224,15 @@ def generate_prediction(city: str, db: Session = Depends(get_db)):
 
     for num in scores:
         if is_odd_heavy and num % 2 != 0:
-            scores[num] += 1.5
+            scores[num] += 0.3
         elif not is_odd_heavy and num % 2 == 0:
-            scores[num] += 1.5
+            scores[num] += 0.3
 
         if num in hot_numbers:
-            scores[num] += 2.0
+            scores[num] += 0.6
 
         if jora_trending and num in joras:
-            scores[num] += 2.5
+            scores[num] += 0.5
 
     # --- PHASE 3: SELECT & FORMAT TARGETS ---
     sorted_targets = sorted(scores.items(), key=lambda x: x[1], reverse=True)
