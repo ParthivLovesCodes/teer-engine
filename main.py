@@ -1,11 +1,13 @@
 import os
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, Date, String
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
+
+from prediction_engine import generate_prediction_from_history, run_backtest
 
 # --- 1. DATABASE CONNECTION (NEON POSTGRESQL) ---
 raw_url = os.getenv("DATABASE_URL", "").strip()
@@ -66,51 +68,8 @@ class PredictionCreate(BaseModel):
     numbers: str
 
 
-# --- 4. CORE PREDICTION LOGIC ---
-PROFILES = {
-    "V6.0": {
-        "w_recent_sr": 0.6, "w_recent_fr": 0.3, "w_house": 0.2,
-        "w_ending": 0.2, "w_infect": 0.3, "w_cold": 0.15, "decay": 0.75
-    }
-}
-
-
-def get_value(digit):
-    val_map = {0: 5, 1: 6, 2: 7, 3: 8, 4: 9, 5: 0, 6: 1, 7: 2, 8: 3, 9: 4}
-    return val_map[digit]
-
-
-def generate_shield(n):
-    h = n // 10
-    e = n % 10
-    palti = (e * 10) + h
-    house_cut = (get_value(h) * 10) + e
-    ending_cut = (h * 10) + get_value(e)
-    full_cut = (get_value(h) * 10) + get_value(e)
-    family = [n, palti, house_cut, ending_cut, full_cut]
-    return list(dict.fromkeys(family))
-
-
-def get_infection_data(current_city: str, db: Session):
-    other_city = "Shillong" if current_city.lower() == "khanapara" else "Khanapara"
-    last_result = (
-        db.query(TeerResult)
-        .filter(TeerResult.city == other_city)
-        .order_by(TeerResult.result_date.desc())
-        .first()
-    )
-
-    if last_result:
-        return (
-            (last_result.fr // 10, last_result.fr % 10),
-            (last_result.sr // 10, last_result.sr % 10),
-            other_city,
-        )
-    return None, None, None
-
-
-# --- 5. FASTAPI APPLICATION ---
-app = FastAPI(title="Teer Prediction API - V6.0 Evasion Protocol")
+# --- 4. FASTAPI APPLICATION ---
+app = FastAPI(title="Teer Prediction API - Statistical EWMA Engine")
 
 app.add_middleware(
     CORSMiddleware,
@@ -174,89 +133,42 @@ def get_history(city: str, limit: int = 100, db: Session = Depends(get_db)):
 
 @app.get("/api/predict/{city}")
 def generate_prediction(city: str, db: Session = Depends(get_db)):
-    results = (
+    rows = (
         db.query(TeerResult)
         .filter(TeerResult.city == city.capitalize())
-        .order_by(TeerResult.result_date.desc())
-        .limit(30)
+        .order_by(TeerResult.result_date.asc())
         .all()
     )
 
-    if not results:
-        raise HTTPException(status_code=400, detail="Need history data to predict")
+    if len(rows) < 10:
+        raise HTTPException(status_code=400, detail="Need at least 10 days of history to predict")
 
-    scores = {i: 0.0 for i in range(100)}
+    history = [
+        {"result_date": str(r.result_date), "fr": r.fr, "sr": r.sr}
+        for r in rows
+    ]
 
-    # --- PHASE 1: V6.0 BASE LOGIC (Faster Decay & Stronger Daily Weight) ---
-    for i, row in enumerate(results):
-        decay = 0.78 ** i
-        scores[row.fr] += 3.0 * decay
-        scores[row.sr] += 2.0 * decay
+    return generate_prediction_from_history(history)
 
-        cut_fr = (row.fr + 50) % 100
-        cut_sr = (row.sr + 50) % 100
-        scores[cut_fr] += 1.2 * decay
-        scores[cut_sr] += 0.8 * decay
 
-    # --- PHASE 1.5: RECENT 3-DAY HOUSE & ENDING GRAVITY ---
-    for i, row in enumerate(results[:3]):
-        r_decay = 0.70 ** i
-        fr_h, fr_e = row.fr // 10, row.fr % 10
-        sr_h, sr_e = row.sr // 10, row.sr % 10
-        for num in range(100):
-            h, e = num // 10, num % 10
-            if h == fr_h or e == fr_e:
-                scores[num] += 0.35 * r_decay
-            if h == sr_h or e == sr_e:
-                scores[num] += 0.20 * r_decay
+@app.get("/api/backtest/{city}")
+def backtest_city(city: str, test_days: int = 30, db: Session = Depends(get_db)):
+    rows = (
+        db.query(TeerResult)
+        .filter(TeerResult.city == city.capitalize())
+        .order_by(TeerResult.result_date.asc())
+        .all()
+    )
 
-    # --- PHASE 2: V7.0 DYNAMIC LEARNING MODULE (Balanced Tie-Breakers) ---
-    recent_7_fr = [r.fr for r in results[:7]]
-    odd_count = sum(1 for n in recent_7_fr if n % 2 != 0)
-    is_odd_heavy = odd_count > 3
+    if len(rows) <= test_days + 20:
+        raise HTTPException(status_code=400, detail="Not enough history for backtest")
 
-    all_nums = [r.fr for r in results] + [r.sr for r in results]
-    hot_numbers = [num for num, count in Counter(all_nums).most_common(5)]
+    history = [
+        {"result_date": str(r.result_date), "fr": r.fr, "sr": r.sr}
+        for r in rows
+    ]
 
-    joras = [0, 11, 22, 33, 44, 55, 66, 77, 88, 99]
-    jora_hits = sum(1 for n in all_nums if n in joras)
-    jora_trending = jora_hits >= 4
-
-    for num in scores:
-        if is_odd_heavy and num % 2 != 0:
-            scores[num] += 0.3
-        elif not is_odd_heavy and num % 2 == 0:
-            scores[num] += 0.3
-
-        if num in hot_numbers:
-            scores[num] += 0.6
-
-        if jora_trending and num in joras:
-            scores[num] += 0.5
-
-    # --- PHASE 3: SELECT & FORMAT TARGETS ---
-    sorted_targets = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    raw_bait = [x[0] for x in sorted_targets[:20]]
-
-    shields = []
-    for bait in raw_bait[:5]:
-        evasion = [
-            (bait + 50) % 100,
-            (bait + 1) % 100,
-            (bait - 1) % 100,
-            int(str(bait)[::-1]) if bait > 9 else bait * 10,
-        ]
-        shields.append(
-            {
-                "bait": f"{bait:02d}",
-                "evasion_hits": [f"{h:02d}" for h in set(evasion)],
-            }
-        )
-
-    return {
-        "raw_bait_targets": [f"{b:02d}" for b in raw_bait],
-        "evasion_shields": shields,
-    }
+    return run_backtest(history, test_days=test_days)
 
 
 @app.delete("/api/results/{result_id}")
